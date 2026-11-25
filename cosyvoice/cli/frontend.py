@@ -27,6 +27,38 @@ from cosyvoice.utils.file_utils import logging, load_wav
 from cosyvoice.utils.frontend_utils import contains_chinese, replace_blank, replace_corner_mark, remove_bracket, spell_out_number, split_paragraph, is_only_punctuation
 
 
+# wetext 文本规范化模型的本地缓存（可用 COSYVOICE_WETEXT_DIR 覆盖）
+WETEXT_CACHE = os.path.expanduser(
+    os.environ.get('COSYVOICE_WETEXT_DIR',
+                   '~/.cache/modelscope/hub/pengzhendong/wetext'))
+
+
+def _load_wetext_normalizers():
+    """加载 wetext 中英文规范化模型。
+
+    优先用本地缓存：ModelScope 未登录时 `snapshot_download` 会 403
+    （Authentication token does not exist），整个 frontend 直接不可用，
+    数字/单位/英文缩写就不会被规范化（"2026年" 会原样送进 tokenizer）。
+    本地缺文件时才回退到联网下载。
+    """
+    from wetext import Normalizer
+
+    def _p(*parts):
+        return os.path.join(WETEXT_CACHE, *parts)
+
+    if os.path.exists(_p('zh', 'tn', 'tagger.fst')):
+        zh = Normalizer(tagger_path=_p('zh', 'tn', 'tagger.fst'),
+                        verbalizer_path=_p('zh', 'tn', 'verbalizer.fst'),
+                        lang='zh')
+        en = Normalizer(tagger_path=_p('en', 'tn', 'tagger.fst'),
+                        verbalizer_path=_p('en', 'tn', 'verbalizer.fst'),
+                        lang='en')
+    else:                                # 本地没有缓存：走原始联网下载
+        zh = Normalizer(remove_erhua=False)
+        en = Normalizer()
+    return zh, en
+
+
 class CosyVoiceFrontEnd:
 
     def __init__(self,
@@ -64,10 +96,7 @@ class CosyVoiceFrontEnd:
             logging.info('use ttsfrd frontend')
         except:
             try:
-                from wetext import Normalizer as ZhNormalizer
-                from wetext import Normalizer as EnNormalizer
-                self.zh_tn_model = ZhNormalizer(remove_erhua=False)
-                self.en_tn_model = EnNormalizer()
+                self.zh_tn_model, self.en_tn_model = _load_wetext_normalizers()
                 self.text_frontend = 'wetext'
                 logging.info('use wetext frontend')
             except:
