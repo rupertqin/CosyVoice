@@ -258,8 +258,8 @@ def char_level_timestamps(text, wav_path, sample_rate, engine='funasr', model_id
     sm = difflib.SequenceMatcher(None, target, asr_text, autojunk=False)
     # 建立原文每个字符的时间区间
     n = len(target)
-    starts = [None] * n
-    ends = [None] * n
+    starts: List[Optional[float]] = [None] * n
+    ends: List[Optional[float]] = [None] * n
     # 通过 opcodes 对齐：只信任 equal 块；其余用插值
     matches = []
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
@@ -718,6 +718,9 @@ class CosyVoiceSRT:
                 tts_text via ASR and a word-level SRT is produced.
             asr_model_id: optional model id for mlx-whisper (default
                 'mlx-community/whisper-large-v3-mlx').
+            sentence_pause: 句间停顿秒数（默认 0）。在相邻合成段之间插入等长静音，
+                字幕时间轴同步顺延（静音段不落字幕）。注意停顿加在"合成段"边界
+                （约每 60~80 字一段），不是每个句子。
             *args / **kwargs: forwarded to the inference method.
 
         Returns:
@@ -732,6 +735,9 @@ class CosyVoiceSRT:
         """
         word_srt = asr_engine is not None
         want_subtitles = return_srt or bool(srt_path) or return_subtitles is not None or word_srt
+
+        # 包装器专有参数：必须在委托判断之前取出，否则会被透传给底层模型导致 TypeError
+        sentence_pause = float(kwargs.pop('sentence_pause', 0.0) or 0.0)
 
         if not want_subtitles and not build_subtitles_only and not return_seq:
             # No SRT requested — delegate to original
@@ -787,10 +793,17 @@ class CosyVoiceSRT:
         segments = []
         offset = 0.0
         audios = []
+        pause_samples = int(round(sentence_pause * self.sample_rate)) if sentence_pause > 0 else 0
 
         for idx, result in enumerate(gen):
-            audios.append(result['tts_speech'])
-            duration = result['tts_speech'].shape[1] / self.sample_rate
+            chunk = result['tts_speech']
+            if pause_samples and audios:
+                # 句间插入静音（字幕时间轴同步后移，静音段不落字幕）
+                audios.append(torch.zeros(1, pause_samples,
+                                          dtype=chunk.dtype, device=chunk.device))
+                offset += pause_samples / self.sample_rate
+            audios.append(chunk)
+            duration = chunk.shape[1] / self.sample_rate
             seg_text = (texts[idx] if texts and idx < len(texts)
                         else f'[{idx}]')
             if subtitle_split and texts:
@@ -871,7 +884,8 @@ class CosyVoiceSRT:
                       subtitle_split: bool = True,
                       subtitle_min_length: int = _SUBTITLE_MIN_LENGTH,
                       asr_engine: Optional[str] = None,
-                      asr_model_id: Optional[str] = None):
+                      asr_model_id: Optional[str] = None,
+                      sentence_pause: float = 0.0):
         if return_srt or srt_path or return_subtitles or build_subtitles_only or return_seq or asr_engine:
             assert not stream, 'return_srt requires stream=False; use return_seq for streaming access'
         return self._run_and_build(
@@ -879,7 +893,8 @@ class CosyVoiceSRT:
             return_subtitles, build_subtitles_only, return_seq,
             subtitle_split, subtitle_min_length,
             asr_engine, asr_model_id,
-            spk_id, stream=stream, speed=speed, text_frontend=text_frontend
+            spk_id, stream=stream, speed=speed, text_frontend=text_frontend,
+            sentence_pause=sentence_pause
         )
 
     def inference_zero_shot(self, tts_text, prompt_text, prompt_wav,
@@ -893,7 +908,8 @@ class CosyVoiceSRT:
                             subtitle_min_length: int = _SUBTITLE_MIN_LENGTH,
                             asr_engine: Optional[str] = None,
                             asr_model_id: Optional[str] = None,
-                            subtitle_text: Optional[str] = None):
+                            subtitle_text: Optional[str] = None,
+                            sentence_pause: float = 0.0):
         if return_srt or srt_path or return_subtitles or build_subtitles_only or return_seq or asr_engine:
             assert not stream, 'return_srt requires stream=False; use return_seq for streaming access'
         return self._run_and_build(
@@ -903,7 +919,8 @@ class CosyVoiceSRT:
             asr_engine, asr_model_id, subtitle_text,
             prompt_text, prompt_wav,
             zero_shot_spk_id=zero_shot_spk_id,
-            stream=stream, speed=speed, text_frontend=text_frontend
+            stream=stream, speed=speed, text_frontend=text_frontend,
+            sentence_pause=sentence_pause
         )
 
     def inference_cross_lingual(self, tts_text, prompt_wav,
@@ -916,7 +933,8 @@ class CosyVoiceSRT:
                                 subtitle_split: bool = True,
                                 subtitle_min_length: int = _SUBTITLE_MIN_LENGTH,
                                 asr_engine: Optional[str] = None,
-                                asr_model_id: Optional[str] = None):
+                                asr_model_id: Optional[str] = None,
+                                sentence_pause: float = 0.0):
         if return_srt or srt_path or return_subtitles or build_subtitles_only or return_seq or asr_engine:
             assert not stream, 'return_srt requires stream=False; use return_seq for streaming access'
         return self._run_and_build(
@@ -926,7 +944,8 @@ class CosyVoiceSRT:
             asr_engine, asr_model_id,
             prompt_wav,
             zero_shot_spk_id=zero_shot_spk_id,
-            stream=stream, speed=speed, text_frontend=text_frontend
+            stream=stream, speed=speed, text_frontend=text_frontend,
+            sentence_pause=sentence_pause
         )
 
     def inference_instruct(self, tts_text, spk_id, instruct_text,
@@ -938,7 +957,8 @@ class CosyVoiceSRT:
                            subtitle_split: bool = True,
                            subtitle_min_length: int = _SUBTITLE_MIN_LENGTH,
                            asr_engine: Optional[str] = None,
-                           asr_model_id: Optional[str] = None):
+                           asr_model_id: Optional[str] = None,
+                           sentence_pause: float = 0.0):
         if return_srt or srt_path or return_subtitles or build_subtitles_only or return_seq or asr_engine:
             assert not stream, 'return_srt requires stream=False; use return_seq for streaming access'
         return self._run_and_build(
@@ -947,7 +967,8 @@ class CosyVoiceSRT:
             subtitle_split, subtitle_min_length,
             asr_engine, asr_model_id,
             spk_id, instruct_text,
-            stream=stream, speed=speed, text_frontend=text_frontend
+            stream=stream, speed=speed, text_frontend=text_frontend,
+            sentence_pause=sentence_pause
         )
 
     def inference_instruct2(self, tts_text, instruct_text, prompt_wav,
@@ -960,7 +981,8 @@ class CosyVoiceSRT:
                             subtitle_split: bool = True,
                             subtitle_min_length: int = _SUBTITLE_MIN_LENGTH,
                             asr_engine: Optional[str] = None,
-                            asr_model_id: Optional[str] = None):
+                            asr_model_id: Optional[str] = None,
+                            sentence_pause: float = 0.0):
         if return_srt or srt_path or return_subtitles or build_subtitles_only or return_seq or asr_engine:
             assert not stream, 'return_srt requires stream=False; use return_seq for streaming access'
         return self._run_and_build(
@@ -970,7 +992,8 @@ class CosyVoiceSRT:
             asr_engine, asr_model_id,
             instruct_text, prompt_wav,
             zero_shot_spk_id=zero_shot_spk_id,
-            stream=stream, speed=speed, text_frontend=text_frontend
+            stream=stream, speed=speed, text_frontend=text_frontend,
+            sentence_pause=sentence_pause
         )
 
     # ── internal helpers ──

@@ -12,6 +12,16 @@
 #   python gen.py --model cosyvoice3 --voice nice_mocangli --text-file output/speech.txt \
 #     --out output/audio.m4a --srt output/audio.srt --flow-steps 5 --speed 1 --bitrate 96k
 #
+# 文本内停顿标记（写在文本里，无需命令行参数）：
+#   你好，这是第一句。[pause:800]这是第二句。[pause]最后一句。
+#   [pause] = 300ms，[pause:500] = 500ms；也支持【停顿】/【停顿:500】
+#   标记不朗读、不进字幕，只产生静音（表现为字幕空档）
+#
+# 长段落自动停顿（auto_pause_chars）：
+#   不用手写标记，按段落字数自动插入同样的 [pause:ms]。
+#   段落以换行分隔；某段字数超过 auto_pause_chars 时，在该段末尾补一个
+#   [pause:auto_pause_ms]。只作用于合成时的内存文本，text_file 源文件不会被改写。
+#
 # 临时覆盖示例：
 #   python gen.py --voice man_surprise --text "换个音色试听"
 #   python gen.py --out output/audio.wav --bits 16      # 改成 16bit wav
@@ -21,11 +31,11 @@
 
 # ── 模型与音色 ──
 model: cosyvoice3            # cosyvoice2 / cosyvoice3
-voice: nice_mocangli         # 见 python gen.py --help 的音色列表
+voice: nice_caixukun         # 见 python gen.py --help 的音色列表
 
 # ── 合成文本（二选一，text_file 优先）──
 text: ""                     # 直接写文本
-text_file: speech.txt # 从文件读文本
+text_file: speech.txt        # 从文件读文本
 
 # ── 输出 ──
 out: output/audio.m4a        # 按后缀自动选格式：wav/flac/m4a/mp3
@@ -38,8 +48,18 @@ srt_format: srt              # srt / vtt
 srt_min_length: 12           # 单条字幕最短字数，过短相邻句会合并
 
 # ── 性能 ──
-flow_steps: 10                # Flow 扩散步数：10=原版质量，5 约快 20~35%（音质略降）
+flow_steps: 6                # Flow 扩散步数：10=原版质量，5 约快 20~35%（音质略降）
 speed: 1.0                   # 语速倍率：>1 更快更短，<1 更慢更从容
+sentence_pause: 0            # 句间停顿（毫秒）：0=保持模型原本节奏；建议 100~500
+auto_pause_chars: 0          # 长段落自动停顿阈值：段落字数 > 该值时在段末自动补 [pause]；0=关闭
+auto_pause_ms: 500           # 自动插入的停顿时长（毫秒）
 threads: 0                   # CPU 线程数：0 = PyTorch 默认
 jobs: 1                      # 并行进程数：1 = 不并行（16GB 内存机器不建议 >1）
-seed: 0                      # 随机种子，固定可复现
+seed: 666                      # 随机种子，固定可复现
+
+# ── 段落级缓存与段间间隙 ──
+# 段落 = text_file 里的一个非空行。每段按「段落文本哈希 + 配置指纹」缓存，
+# 改哪段就只重合成哪段；输出音频与字幕时间轴每次重新拼接/重算。
+seg_cache: true              # false = 回到整篇流程（行为与旧版本完全一致）
+cache_dir: ""                # 空 = <输出目录>/.cache/cv_seg；可指向别处复用缓存
+join_gap_ms: 400             # 段落连接处的间隔（毫秒）；段落首尾静音会被裁掉，连接处精确插入该值
