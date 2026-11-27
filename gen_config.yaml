@@ -8,6 +8,9 @@
 #
 # 用 --config 指定其它配置文件；用 --no-config 完全忽略本文件。
 #
+# 相对路径（out / srt / text_file / cache_dir）以**本文件所在目录**为基准，
+# 与在哪个目录执行 python gen.py 无关：产物固定落在仓库根的 output/。
+#
 # 本文件的取值等价于下面这条命令（因此日常只需 `python gen.py`）：
 #   python gen.py --model cosyvoice3 --voice nice_mocangli --text-file output/speech.txt \
 #     --out output/audio.m4a --srt output/audio.srt --flow-steps 5 --speed 1 --bitrate 96k

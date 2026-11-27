@@ -39,7 +39,7 @@ conda run -n cosyvoice pip install jieba               # 中文分词（逐词�
 | `--voice`                | 是   | 参考音色（见下方"可用音色"）                                 |
 | `--text` / `--text-file` | 是   | 合成文本（二选一，优先 `--text-file`）                       |
 | `--model`                | 否   | `cosyvoice2`（默认）/ `cosyvoice3`                           |
-| `--out`                  | 否   | 输出路径，默认 `output.wav`。**按后缀自动选格式**：wav/flac/m4a/mp3 |
+| `--out`                  | 否   | 输出路径，默认 `output/audio.wav`。**按后缀自动选格式**：wav/flac/m4a/mp3 |
 | `--bits`                 | 否   | wav 位深（默认 16 = PCM，体积为 32bit float 的一半；32 = IEEE Float） |
 | `--bitrate`              | 否   | 有损格式码率（`.m4a`/`.mp3`，默认 128k；语音建议 96k~128k） |
 | `--srt`                  | 否   | 同步导出逐句 srt 路径（不传不导出）                          |
@@ -119,6 +119,10 @@ conda run -n cosyvoice python gen.py --no-config --voice man_surprise --text "�
 
 > 注意：配置里的 `out` / `srt` 也是默认值，所以**不加 `--out` 时会写到配置指定的路径**
 > （可能覆盖已有文件）。临时试验建议显式传 `--out`；要本次关闭字幕用 `--srt ""`。
+
+> **路径基准**：`out` / `srt` / `text_file` / `cache_dir` 的相对路径一律以**配置文件所在目录**
+> 为基准（无配置文件时 = 仓库根）。所以在任何目录执行 `python gen.py`，产物都固定落在仓库根的
+> `output/` 下，不会跟着当前工作目录跑（早期版本按 cwd 解析，曾把产物写进 `pretrained_models/output/`）。
 
 ### 可用音色
 

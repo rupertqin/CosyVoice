@@ -53,3 +53,4 @@ pretrained_models/*
 output/
 
 speech.txt
+.codebuddy

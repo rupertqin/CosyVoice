@@ -22,6 +22,12 @@
 优先级：命令行参数 > gen_config.yaml > 本文件内置默认值（CONFIG_DEFAULTS）。
 配置文件里空字符串 "" 视为"未设置"；未识别的键会提示后忽略。
 
+路径
+----
+out / srt / text_file / cache_dir 中的相对路径一律以**配置文件所在目录**为基准
+（无配置文件时 = 本脚本所在目录，即仓库根）。因此无论从哪个目录执行
+`python gen.py`，产物都固定落在仓库根下（默认 output/），不会随工作目录漂移。
+
 输出格式（按 --out 后缀自动选择）
 --------------------------------
 .wav   默认，16-bit PCM。--bits 16/32 可选；32bit = 上游 torchaudio 默认行为
@@ -57,7 +63,13 @@ import time
 import hashlib
 import argparse
 from typing import Any
-sys.path.append('third_party/Matcha-TTS')
+
+# 本脚本（仓库根）目录。所有相对路径都以它为基准，避免随当前工作目录漂移。
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# Matcha-TTS 子模块：上游写的是相对路径 'third_party/Matcha-TTS'，只在仓库根
+# 目录下执行时才生效（在别的目录跑会 No module named 'matcha'），改为绝对路径。
+sys.path.append(os.path.join(SCRIPT_DIR, 'third_party', 'Matcha-TTS'))
 # 重依赖（torch / hyperpyyaml / onnxruntime 等）延迟到解析参数后再导入，
 # 方便在未装依赖的环境里先跑 --help / 参数校验。
 _IMPORTS = None
@@ -75,9 +87,11 @@ def _load_deps():
     return _IMPORTS
 
 # 支持的模型 -> (本地模型目录, 是否 chat 式 prompt)
+# 用绝对路径：AutoModel 靠 os.path.exists(model_dir) 判断本地是否已有模型，
+# 相对路径会随工作目录漂移，指错时会去 ModelScope 重新下载几个 GB。
 MODELS = {
-    'cosyvoice2': ('pretrained_models/CosyVoice2-0.5B', False),
-    'cosyvoice3': ('pretrained_models/Fun-CosyVoice3-0.5B', True),
+    'cosyvoice2': (os.path.join(SCRIPT_DIR, 'pretrained_models', 'CosyVoice2-0.5B'), False),
+    'cosyvoice3': (os.path.join(SCRIPT_DIR, 'pretrained_models', 'Fun-CosyVoice3-0.5B'), True),
 }
 
 # CosyVoice3 是 chat 式 LLM，prompt 文本需要这个前缀
@@ -85,7 +99,7 @@ CV3_PROMPT_PREFIX = 'You are a helpful assistant.<|endofprompt|>'
 
 # 参考音色目录：本仓库 asset/voices（已从 F5-TTS/voices 拷入）。
 # 如需调整，可改为绝对路径或其它目录。
-VOICES_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'asset', 'voices')
+VOICES_ROOT = os.path.join(SCRIPT_DIR, 'asset', 'voices')
 
 
 def _discover_voice_dirs():
@@ -887,7 +901,7 @@ CONFIG_DEFAULTS = {
     'voice': None,
     'text': None,
     'text_file': None,
-    'out': 'output.wav',
+    'out': 'output/audio.wav',
     'bits': 16,
     'bitrate': '128k',
     'srt': None,
@@ -971,6 +985,33 @@ def _apply_config(args, cfg):
         setattr(args, key, val)
 
 
+def _path_base(cfg_path):
+    """相对路径的基准目录：配置文件所在目录；没有配置文件时取脚本目录（仓库根）。"""
+    if cfg_path:
+        return os.path.dirname(os.path.abspath(cfg_path))
+    return SCRIPT_DIR
+
+
+def _rebase_paths(args, base):
+    """把路径类参数的相对路径按 base 解析成绝对路径（绝对路径原样保留）。
+
+    历史 BUG：这些路径原先按进程工作目录解析，在别的目录下 `python gen.py`
+    会让产物落到 <cwd>/output/（例如 pretrained_models/output/）。现在统一以
+    配置文件目录（默认仓库根）为基准，与 genVideo/cp-audio.sh 的假设一致。
+    """
+    moved = []
+    for key in ('out', 'srt', 'text_file', 'cache_dir'):
+        val = getattr(args, key, None)
+        if not isinstance(val, str) or not val or os.path.isabs(val):
+            continue
+        new = os.path.normpath(os.path.join(base, val))
+        if new != val:
+            setattr(args, key, new)
+            moved.append('{}={}'.format(key, new))
+    if moved:
+        print('相对路径以 {} 为基准：{}'.format(base, '，'.join(moved)))
+
+
 def _validate_args(args, voices):
     """校验合并后的参数（配置值不经过 argparse 校验，需要自己查）。返回错误信息或 None。"""
     if args.model not in MODELS:
@@ -1018,7 +1059,8 @@ def _build_parser(voices):
     parser.add_argument('--text', default=None, help='外置目标文本（与 --text-file 二选一，优先 --text-file）')
     parser.add_argument('--text-file', default=None, help='从文件读取目标文本')
     parser.add_argument('--out', default=None,
-                        help='输出路径，默认 output.wav。按后缀自动选格式：'
+                        help='输出路径，默认 output/audio.wav（相对路径以配置文件目录、'
+                             '即仓库根为基准）。按后缀自动选格式：'
                              'wav（默认16bit）/ flac（无损）/ m4a、mp3（有损，需 ffmpeg）')
     parser.add_argument('--bits', type=int, choices=[16, 32], default=None,
                         help='输出位深（默认 16 = PCM，体积为 32bit float 的一半；32 = IEEE Float）')
@@ -1081,6 +1123,9 @@ def main():
     _apply_config(args, cfg)
     if cfg:
         print('配置来源: {}（命令行参数优先）'.format(cfg_path))
+
+    # 相对路径统一按配置文件目录（默认仓库根）解析，避免随工作目录漂移
+    _rebase_paths(args, _path_base(cfg_path if cfg else None))
 
     err = _validate_args(args, voices)
     if err:
