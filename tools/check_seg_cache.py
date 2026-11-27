@@ -54,7 +54,7 @@ class FakeCV:
         self.calls = []
 
     def inference_zero_shot(self, tts_text, prompt_text, prompt_wav, stream=False,
-                            speed=1.0, return_subtitles=None, subtitle_min_length=12,
+                            speed=1.0, return_subtitles=None, subtitle_range=None,
                             subtitle_text=None, sentence_pause=0.0, **kw):
         self.calls.append(tts_text)
         n = max(1, len(tts_text))
@@ -74,7 +74,7 @@ class FakeCV:
 def make_args(tmpdir, **over):
     base = dict(
         model='cosyvoice3', voice='fake_voice', out=os.path.join(tmpdir, 'out.wav'),
-        srt=os.path.join(tmpdir, 'out.srt'), srt_format='srt', srt_min_length=12,
+        srt=os.path.join(tmpdir, 'out.srt'), srt_format='srt', srt_range=[12, 24],
         flow_steps=5, speed=1.0, sentence_pause=0, auto_pause_chars=0,
         auto_pause_ms=500, seg_cache=True, cache_dir='', join_gap_ms=400,
         seed=0, regen_set=set(),

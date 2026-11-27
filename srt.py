@@ -34,7 +34,7 @@ Usage:
 
 import torch
 import re
-from typing import Optional, List, Dict, Generator
+from typing import Optional, List, Dict, Generator, Tuple
 from cosyvoice.cli.cosyvoice import CosyVoice, CosyVoice2, CosyVoice3
 
 
@@ -42,16 +42,31 @@ from cosyvoice.cli.cosyvoice import CosyVoice, CosyVoice2, CosyVoice3
 #  Subtitle sentence splitting (independent of synthesis splitting)
 # ═══════════════════════════════════════════════════════════════
 
-# 按逗号/句号/问号/感叹号等标点切分（字幕更短），再按 min_length 向后合并，
-# 避免相邻短句太碎。默认不拆碎到 12 个中文字符以下。
-_SUBTITLE_SENT_END = re.compile(r'(?<=[。？！；.!?;:：…，,])')
-_SUBTITLE_MIN_LENGTH = 12
+# 只在"句子结束"的标点后切分字幕，再按区间向后合并，避免相邻短句太碎。
+# 逗号/顿号/分号/冒号属于句内停顿，切开就会把一句话从中间截断——例如
+# "第一滴眼泪说：瞧这草坪上奔跑的孩子们，真美啊！" 曾被切成
+# "…孩子们" + "真美啊！" 两条，读起来像两句话。
+# 英文句点仅在后接空白或文本结尾时才算句末，避免切开小数（3.5）与网址。
+_SUBTITLE_SENT_END = re.compile(r'(?<=[。！？…!?])|(?<=\.)(?=\s|$)')
+# 句内分句标点：只在"句子内部"切短字幕时使用（绝不能切开句子）
+_SUBTITLE_CLAUSE_END = re.compile(r'(?<=[，、；：,;])')
+# 字幕字数区间 (min, max)，对应配置 srt_range：
+#   min —— 过短的句子向后合并，直到可见字数不少于 min；
+#   max —— 一条字幕超过 max 才在句内按逗号/顿号再切；
+#   (0, 0) —— 不合并、也不按长度切分句，只按句末标点切；
+#   max=0（min>0）—— 只合并不切（不设上限）。
+_SUBTITLE_RANGE = (12, 24)
+# 句末标点（用于判断"这句说完了没有"）
+_SENT_END_CHARS = '。！？…!?'
 # 允许保留在句尾的标点：只有问号/感叹号
 _TRAILING_KEEP = set('？！?!')
 # 句尾"包裹字符"（引号/括号的右半边）：清理句尾标点时要跨过它们看正文
 _CLOSERS = '”’」』》〉）】"\''
 # 允许从下一条字幕开头"挪回"上一条结尾的标点（开引号 “ 「 等不算）
 _MOVABLE_LEADING = set('。，、；：？！…,.!?;:）】》」』”’"\'')
+# 文本内停顿标记（对回原文时忽略）：[pause] / [pause:500] / 【停顿:500】
+_PAUSE_MARKER_RE = re.compile(
+    r'[\[【]\s*(?:pause|停顿)\s*(?::\s*\d+\s*)?[\]】]', re.IGNORECASE)
 
 
 def _norm_ws(text: str) -> str:
@@ -308,6 +323,16 @@ def _is_pure_punct(token: str) -> bool:
     return bool(token)
 
 
+def _core_chars(text: str) -> str:
+    """只保留"实字"（去掉空白与标点），用于把字幕块对回原文。"""
+    return ''.join(ch for ch in text if not _is_pure_punct(ch))
+
+
+def _len_chars(text: str) -> int:
+    """可见字数（不计空白与标点），字幕长度统一按这个口径算。"""
+    return len(_core_chars(text))
+
+
 def _map_norm_back(raw_text, norm_sentences):
     """把归一化后的句子映射回原始文本片段（保留原始写法，如阿拉伯数字）。
 
@@ -516,48 +541,245 @@ def word_level_timestamps(text, char_segs, clamp_unaligned_edges=True,
     return words
 
 
-def split_subtitle_sentences(text, min_length=_SUBTITLE_MIN_LENGTH):
-    """按逗号/句号/问号/感叹号等标点切分，再合并过短的相邻句。
+def _resolve_range(srt_range=None):
+    """把 srt_range 归一化成 (min, max)。
 
-    与 CosyVoice 合成用的 60~80 token 长句切分解耦：
-    只用于字幕断句，不改变合成句段。
+    None/空/格式不对 → 默认区间；min<=0 → (0, 0)（不合并也不切）；
+    max<=0（min>0）→ 不设上限，只合并不切；max<min → 按 min 处理。
+    """
+    if not srt_range:
+        return _SUBTITLE_RANGE
+    try:
+        min_len, max_len = srt_range
+    except (TypeError, ValueError):
+        return _SUBTITLE_RANGE
+    try:
+        min_len, max_len = int(min_len), int(max_len)
+    except (TypeError, ValueError):
+        return _SUBTITLE_RANGE
+    if min_len <= 0:
+        return (0, 0)
+    if 0 < max_len < min_len:
+        max_len = min_len
+    return (min_len, max(0, max_len))
+
+
+def split_subtitle_sentences(text, srt_range=_SUBTITLE_RANGE, trim=True):
+    """先切句、再切分句：正常情况下一条字幕就是一个完整的句子。
+
+    1) 按句末标点（。！？…!?）切句——句子是最小单位，不跨句；
+    2) 过短的句子先与相邻句子合并（累积到 min），避免一闪而过；
+    3) 只有合并后的句子超过 max 时，才在**句子内部**按逗号切分句，
+       每片不少于 min、尾巴并回本组最后一片，绝不并进下一句。
+
+    这样普通长度的句子不会被切开。旧版是按字数一路往后累积的，会把上一句的
+    尾巴划给下一句（"…孩子们，" | "真美啊！第二滴眼泪说…"）。
+
+    与 CosyVoice 合成用的 60~80 token 长句切分解耦：只用于字幕断句。
 
     Args:
         text: 待断句文本。
-        min_length: 每条字幕的最短字符数（中文字符数近似）。相邻短句会被
-            向后合并，保证每条不低于该长度。传 0 表示不做合并（全按标点切）。
+        srt_range: 字数区间 (min, max)。(0, 0) 表示不合并、也不按长度切分句；
+            max=0（min>0）表示只合并不切；None 用默认区间。
+        trim: 是否清理句尾标点（只保留问号/感叹号）。跨段续接前需传 False，
+            否则逗号会被提前抹掉、丢失句子边界信息。
 
     Returns:
         断句后的字符串列表（非空）。
     """
-    # 1) 按标点初步切分
+    # 1) 按句末标点切句；孤悬的全角引号归并到前一句
     parts = [p for p in _SUBTITLE_SENT_END.split(text) if p.strip()]
-    # 中文全角引号如果孤悬在句尾，归并到前一句
-    merged = []
+    sents = []
     for p in parts:
-        if merged and p in ('"', '"', '”', '「', '」'):
-            merged[-1] = merged[-1] + p
+        if sents and p in ('"', '"', '”', '「', '」'):
+            sents[-1] = sents[-1] + p
         else:
-            merged.append(p)
+            sents.append(p)
 
-    # 2) 向后合并过短句，保证每条 >= min_length
-    if min_length <= 0:
-        return [_trim_trailing_punct(p) for p in merged if p.strip()]
+    min_len, max_len = _resolve_range(srt_range)
+    if min_len <= 0:
+        cues = [s.strip() for s in sents]
+    else:
+        # 2) 过短的句子与相邻句子合并成"句子组"——但只在不超长时才合并，
+        #    宁可留一条短字幕，也不为了凑长度把下一句切开
+        groups, buf = [], ''
+        for s in sents:
+            if buf and max_len > 0 and _len_chars(buf + s) > max_len:
+                groups.append(buf)
+                buf = s
+            else:
+                buf += s
+            if _len_chars(buf) >= min_len:
+                groups.append(buf)
+                buf = ''
+        if buf.strip():
+            if (groups and max_len > 0
+                    and _len_chars(groups[-1] + buf) <= max_len):
+                groups[-1] += buf          # 末尾余量并回上一组
+            else:
+                groups.append(buf)
+        # 3) 只有超长的组才在句内按逗号切
+        cues = []
+        for g in groups:
+            cues.extend(_split_long_group(g.strip(), (min_len, max_len)))
 
-    result = []
-    buf = ''
-    for p in merged:
+    if not trim:
+        return [c for c in cues if c]
+    return [_trim_trailing_punct(c) for c in cues if c]
+
+
+def _split_long_group(group, srt_range=_SUBTITLE_RANGE):
+    """句子组不超过 max 就整条返回；超过时在句内按逗号切。
+
+    每片按 min 累积；末尾不足 min 的尾巴并回本组前一片。
+    """
+    min_len, max_len = _resolve_range(srt_range)
+    if min_len <= 0 or max_len <= 0 or _len_chars(group) <= max_len:
+        return [group]
+    clauses = [p for p in _SUBTITLE_CLAUSE_END.split(group) if p.strip()]
+    if len(clauses) <= 1:
+        return [group]
+
+    cues, buf = [], ''
+    for p in clauses:
         buf += p
-        if len(buf) >= min_length:
-            result.append(buf.strip())
+        if _len_chars(buf) >= min_len:
+            cues.append(buf.strip())
             buf = ''
-    # 末尾剩余不足 min_length 的尾巴：并入上一条（若有），否则单独成条
     if buf.strip():
-        if result:
-            result[-1] = result[-1] + buf.strip()
+        if cues:
+            cues[-1] = cues[-1] + buf.strip()      # 尾巴留在本组，不跨句
         else:
-            result.append(buf.strip())
-    return [_trim_trailing_punct(r) for r in result if r]
+            cues.append(buf.strip())
+    return cues
+
+
+def _can_merge(prev_text, text, max_len):
+    """合并后是否不超过上限（max_len<=0 表示不设上限）。"""
+    return max_len <= 0 or _len_chars(prev_text + text) <= max_len
+
+
+def _ends_sentence(text: str) -> bool:
+    """文本是否以句末标点结束（会跨过句尾的引号/括号）。"""
+    t = (text or '').strip()
+    while t and t[-1] in _CLOSERS:
+        t = t[:-1].strip()
+    return bool(t) and t[-1] in _SENT_END_CHARS
+
+
+def join_broken_cues(pieces, srt_range=(0, 0)):
+    """把合成段接缝处被切断的句子接回去（字幕不跨句，也不在句中切开）。
+
+    合成时 frontend 按 token 预算切段，切点可能落在逗号处
+    （"…看见孩子们，" | "真美啊！…"）。段内字幕由 split_subtitle_sentences
+    负责（先切句、再在句内切分句），这里只处理**段与段的接缝**：
+    若上一块还没以句末标点结束、而当前块是新合成段的第一块，就把两块接起来
+    （文本拼接、时间取并集）。
+
+    Args:
+        pieces: [{'text','start','end', 'chunk_start'?'attach_to_prev'?}, ...]，
+            text 必须保留原始标点（split_subtitle_sentences(..., trim=False)）。
+        srt_range: 字数区间 (min, max)。默认 (0, 0) = 只做接缝续接、不合并；
+            min>0 时把过短字幕合并到 min，合并后不超过 max（max=0 不设上限）。
+
+    Returns:
+        新的 segment 列表（已 trim 句尾标点）。
+    """
+    cues = []
+    for p in pieces:
+        text = p.get('text') or ''
+        if not text.strip():
+            continue
+        sep = p.get('sep_before') or ''
+        attach = bool(p.get('chunk_start') or p.get('attach_to_prev'))
+        unfinished = bool(cues) and not _ends_sentence(cues[-1]['text'])
+        if (attach and unfinished
+                and not any(ch in _SENT_END_CHARS for ch in sep)):
+            joiner = ''.join(ch for ch in sep if not ch.isspace())
+            cues[-1]['text'] = cues[-1]['text'].rstrip() + joiner + text.lstrip()
+            cues[-1]['end'] = max(cues[-1]['end'], p['end'])
+        else:
+            cues.append({'text': text, 'start': p['start'], 'end': p['end']})
+
+    min_len, max_len = _resolve_range(srt_range)
+    if min_len > 0:
+        merged = []
+        for c in cues:
+            if (merged and _len_chars(merged[-1]['text']) < min_len
+                    and _can_merge(merged[-1]['text'], c['text'], max_len)):
+                merged[-1]['text'] = merged[-1]['text'].rstrip() + c['text'].lstrip()
+                merged[-1]['end'] = max(merged[-1]['end'], c['end'])
+            else:
+                merged.append(c)
+        # 末尾太短：并入前一条（不单独留一条只有几个字的字幕）
+        if (len(merged) > 1 and _len_chars(merged[-1]['text']) < min_len
+                and _can_merge(merged[-2]['text'], merged[-1]['text'], max_len)):
+            tail = merged.pop()
+            merged[-1]['text'] = merged[-1]['text'].rstrip() + tail['text'].lstrip()
+            merged[-1]['end'] = max(merged[-1]['end'], tail['end'])
+        cues = merged
+
+    for c in cues:
+        c['text'] = _trim_trailing_punct(c['text'])
+    return [c for c in cues if c['text'].strip()]
+
+
+def stitch_cues_by_source(source, cues, srt_range=_SUBTITLE_RANGE):
+    """按原文重建已有字幕块（缓存修复），不改音频。
+
+    段落级缓存把字幕和音频一起落库，命中时不会重新合成；旧版按字数一路往后
+    累积，会出现 "…孩子们" | "真美啊！第二滴眼泪说…" 这种把上一句的尾巴
+    粘到下一句开头、或一条里塞两句的情形。这里不动音频，只按源文本重建：
+
+    1. 用当前规则重新断句（一条 = 一个完整句子；超长句才在句内按逗号切）；
+    2. 旧字幕块的边界当作时间锚点（实字序号 → 时间），新边界按锚点线性插值取时间，
+       所以时间轴仍贴着原音频，只是文字重新分配；
+    3. 文字总字数与旧字幕不一致（如数字被归一化改写）时不动，原样返回。
+
+    Args:
+        source: 该段落原始文本（夹带停顿标记也没关系，会被忽略）。
+        cues: [{'text','start','end'}, ...]，按时间顺序（缓存里的 srt 字段）。
+        srt_range: 断句的字数区间 (min, max)（与配置 srt_range 一致）。
+
+    Returns:
+        重建后的 cues；与原文对不上时原样返回。
+    """
+    if not source or not cues:
+        return cues
+
+    src = _PAUSE_MARKER_RE.sub('', source)
+    cores = [_core_chars(c['text']) for c in cues]
+    if ''.join(cores) != _core_chars(src):
+        return cues                       # 与原文对不上，保守不动
+
+    # 用新规则重新断句（一条 = 一个完整句子；超长句才在句内按逗号切）
+    texts = split_subtitle_sentences(src, srt_range or _SUBTITLE_RANGE)
+    if not texts:
+        return cues
+
+    # 旧字幕块的边界 = 时间锚点（实字序号, 时间）；新边界按锚点线性插值取时间，
+    # 这样既修正了断句，又不会让字幕与音频明显错位。
+    anchors = [(0, float(cues[0]['start']))]
+    pos = 0
+    for core, c in zip(cores, cues):
+        pos += len(core)
+        anchors.append((pos, float(c['end'])))
+
+    def _time_at(core_pos):
+        for (p0, t0), (p1, t1) in zip(anchors, anchors[1:]):
+            if core_pos <= p1:
+                return t1 if p1 == p0 else t0 + (t1 - t0) * (core_pos - p0) / (p1 - p0)
+        return anchors[-1][1]
+
+    out, pos = [], 0
+    for t in texts:
+        n = len(_core_chars(t))
+        if n == 0:
+            continue
+        start = _time_at(pos)
+        pos += n
+        out.append({'text': t, 'start': start, 'end': _time_at(pos)})
+    return out
 
 
 def _len_zh(text: str) -> int:
@@ -693,7 +915,7 @@ class CosyVoiceSRT:
         return_srt: bool, srt_path: Optional[str],
         return_subtitles: Optional[str], build_subtitles_only: bool,
         return_seq: bool, subtitle_split: bool = True,
-        subtitle_min_length: int = _SUBTITLE_MIN_LENGTH,
+        subtitle_range: Optional[Tuple[int, int]] = None,
         asr_engine: Optional[str] = None,
         asr_model_id: Optional[str] = None,
         subtitle_text: Optional[str] = None,
@@ -710,9 +932,10 @@ class CosyVoiceSRT:
                 sentence-level subtitles (by 。？！，, etc.) and apportion the
                 segment's duration proportionally by character count. This only
                 affects subtitles, NOT the synthesis prosody.
-            subtitle_min_length: minimum character length per subtitle. Adjacent
-                short sentences are merged backward so each subtitle is at least
-                this long. Pass 0 to disable merging (split purely by punctuation).
+            subtitle_range: (min, max) visible characters per subtitle. Adjacent
+                short sentences are merged backward until min; a cue longer than max
+                is split at inner punctuation (，、；：). (0, 0) disables both, and
+                max=0 (with min>0) keeps merging but never splits inside a sentence.
             asr_engine: optional ASR engine ('funasr' or 'mlx-whisper') for
                 word-level timestamps. When set, synthesised audio is aligned to
                 tts_text via ASR and a word-level SRT is produced.
@@ -760,21 +983,26 @@ class CosyVoiceSRT:
 
         # ── Build subtitles only (dry-run, no synthesis) ──
         if build_subtitles_only:
-            segments = []
+            pieces = []
             if texts:
                 dummy_duration = 2.0  # placeholder seconds per sentence
                 offset = 0.0
                 for t in texts:
-                    subs = split_subtitle_sentences(t, subtitle_min_length) if subtitle_split else [t]
+                    # trim=False：先保留逗号等句内标点，等跨段续接完成后再统一清理
+                    subs = (split_subtitle_sentences(
+                                t, subtitle_range, trim=False)
+                            if subtitle_split else [t])
                     n = max(len(subs), 1)
                     per = dummy_duration / n
-                    for s in subs:
-                        segments.append({
+                    for k, s in enumerate(subs):
+                        pieces.append({
                             'text': s,
                             'start': offset,
                             'end': offset + per,
+                            'chunk_start': (k == 0),
                         })
                         offset += per
+            segments = join_broken_cues(pieces)
             return None, self._format_subtitles(segments, return_subtitles or 'srt')
 
         # ── Run inference and collect segments ──
@@ -787,10 +1015,10 @@ class CosyVoiceSRT:
 
         if return_seq:
             # Yield (audio, srt_entry) per sentence
-            return self._yield_seq(gen, texts, subtitle_split, subtitle_min_length)
+            return self._yield_seq(gen, texts, subtitle_split, subtitle_range)
 
         # Collect all
-        segments = []
+        pieces = []          # 未清理标点的断句块，允许跨合成段续接
         offset = 0.0
         audios = []
         pause_samples = int(round(sentence_pause * self.sample_rate)) if sentence_pause > 0 else 0
@@ -807,30 +1035,33 @@ class CosyVoiceSRT:
             seg_text = (texts[idx] if texts and idx < len(texts)
                         else f'[{idx}]')
             if subtitle_split and texts:
-                # 把该合成段按句子级标点拆成更短的字幕，并按字数比例分配时长
-                subs = split_subtitle_sentences(seg_text, subtitle_min_length)
-                if len(subs) > 1:
-                    total = max(sum(_len_zh(s) for s in subs), 1)
-                    acc = offset
-                    for s in subs:
-                        dur = duration * _len_zh(s) / total
-                        segments.append({
-                            'text': s,
-                            'start': acc,
-                            'end': acc + dur,
-                        })
-                        acc += dur
-                    offset += duration
-                    continue
-                if len(subs) == 1:
-                    # 单句时也要用处理后的文本（句尾只保留问号/感叹号等规则）
-                    seg_text = subs[0]
-            segments.append({
+                # 段内：先切句、再在句内切分句（trim=False 保留标点，供接缝判断），
+                # 并按字数比例分配本段时长
+                subs = split_subtitle_sentences(seg_text, subtitle_range,
+                                                trim=False)
+                total = max(sum(_len_zh(s) for s in subs), 1)
+                acc = offset
+                for k, s in enumerate(subs):
+                    dur = duration * _len_zh(s) / total
+                    pieces.append({
+                        'text': s,
+                        'start': acc,
+                        'end': acc + dur,
+                        'chunk_start': (k == 0),   # 段首块可能与上一段属于同一句
+                    })
+                    acc += dur
+                offset += duration
+                continue
+            pieces.append({
                 'text': seg_text,
                 'start': offset,
                 'end': offset + duration,
             })
             offset += duration
+
+        # 跨合成段续接：段首块若接在未完结的句子后面，说明 frontend 把句子
+        # 从中间切开了 → 接回上一条（句尾标点清理也在这里做）
+        segments = join_broken_cues(pieces)
 
         # 上游切分可能把闭合引号等切给下一句，这里把开头的收尾标点挪回上一条
         segments = shift_leading_punct(segments)
@@ -882,7 +1113,7 @@ class CosyVoiceSRT:
                       build_subtitles_only: bool = False,
                       return_seq: bool = False,
                       subtitle_split: bool = True,
-                      subtitle_min_length: int = _SUBTITLE_MIN_LENGTH,
+                      subtitle_range: Optional[Tuple[int, int]] = None,
                       asr_engine: Optional[str] = None,
                       asr_model_id: Optional[str] = None,
                       sentence_pause: float = 0.0):
@@ -891,7 +1122,7 @@ class CosyVoiceSRT:
         return self._run_and_build(
             'inference_sft', tts_text, return_srt, srt_path,
             return_subtitles, build_subtitles_only, return_seq,
-            subtitle_split, subtitle_min_length,
+            subtitle_split, subtitle_range,
             asr_engine, asr_model_id,
             spk_id, stream=stream, speed=speed, text_frontend=text_frontend,
             sentence_pause=sentence_pause
@@ -905,7 +1136,7 @@ class CosyVoiceSRT:
                             build_subtitles_only: bool = False,
                             return_seq: bool = False,
                             subtitle_split: bool = True,
-                            subtitle_min_length: int = _SUBTITLE_MIN_LENGTH,
+                            subtitle_range: Optional[Tuple[int, int]] = None,
                             asr_engine: Optional[str] = None,
                             asr_model_id: Optional[str] = None,
                             subtitle_text: Optional[str] = None,
@@ -915,7 +1146,7 @@ class CosyVoiceSRT:
         return self._run_and_build(
             'inference_zero_shot', tts_text, return_srt, srt_path,
             return_subtitles, build_subtitles_only, return_seq,
-            subtitle_split, subtitle_min_length,
+            subtitle_split, subtitle_range,
             asr_engine, asr_model_id, subtitle_text,
             prompt_text, prompt_wav,
             zero_shot_spk_id=zero_shot_spk_id,
@@ -931,7 +1162,7 @@ class CosyVoiceSRT:
                                 build_subtitles_only: bool = False,
                                 return_seq: bool = False,
                                 subtitle_split: bool = True,
-                                subtitle_min_length: int = _SUBTITLE_MIN_LENGTH,
+                                subtitle_range: Optional[Tuple[int, int]] = None,
                                 asr_engine: Optional[str] = None,
                                 asr_model_id: Optional[str] = None,
                                 sentence_pause: float = 0.0):
@@ -940,7 +1171,7 @@ class CosyVoiceSRT:
         return self._run_and_build(
             'inference_cross_lingual', tts_text, return_srt, srt_path,
             return_subtitles, build_subtitles_only, return_seq,
-            subtitle_split, subtitle_min_length,
+            subtitle_split, subtitle_range,
             asr_engine, asr_model_id,
             prompt_wav,
             zero_shot_spk_id=zero_shot_spk_id,
@@ -955,7 +1186,7 @@ class CosyVoiceSRT:
                            build_subtitles_only: bool = False,
                            return_seq: bool = False,
                            subtitle_split: bool = True,
-                           subtitle_min_length: int = _SUBTITLE_MIN_LENGTH,
+                           subtitle_range: Optional[Tuple[int, int]] = None,
                            asr_engine: Optional[str] = None,
                            asr_model_id: Optional[str] = None,
                            sentence_pause: float = 0.0):
@@ -964,7 +1195,7 @@ class CosyVoiceSRT:
         return self._run_and_build(
             'inference_instruct', tts_text, return_srt, srt_path,
             return_subtitles, build_subtitles_only, return_seq,
-            subtitle_split, subtitle_min_length,
+            subtitle_split, subtitle_range,
             asr_engine, asr_model_id,
             spk_id, instruct_text,
             stream=stream, speed=speed, text_frontend=text_frontend,
@@ -979,7 +1210,7 @@ class CosyVoiceSRT:
                             build_subtitles_only: bool = False,
                             return_seq: bool = False,
                             subtitle_split: bool = True,
-                            subtitle_min_length: int = _SUBTITLE_MIN_LENGTH,
+                            subtitle_range: Optional[Tuple[int, int]] = None,
                             asr_engine: Optional[str] = None,
                             asr_model_id: Optional[str] = None,
                             sentence_pause: float = 0.0):
@@ -988,7 +1219,7 @@ class CosyVoiceSRT:
         return self._run_and_build(
             'inference_instruct2', tts_text, return_srt, srt_path,
             return_subtitles, build_subtitles_only, return_seq,
-            subtitle_split, subtitle_min_length,
+            subtitle_split, subtitle_range,
             asr_engine, asr_model_id,
             instruct_text, prompt_wav,
             zero_shot_spk_id=zero_shot_spk_id,
@@ -1004,7 +1235,7 @@ class CosyVoiceSRT:
         return build_srt(segments)
 
     def _yield_seq(self, gen, texts, subtitle_split=True,
-                   subtitle_min_length: int = _SUBTITLE_MIN_LENGTH):
+                   subtitle_range: Optional[Tuple[int, int]] = None):
         """Yields (audio_chunk, srt_entry_dict) per sentence."""
         offset = 0.0
         counter = 0
@@ -1014,7 +1245,7 @@ class CosyVoiceSRT:
             seg_text = (texts[idx] if texts and idx < len(texts)
                         else f'[{idx}]')
             if subtitle_split and texts:
-                subs = split_subtitle_sentences(seg_text, subtitle_min_length)
+                subs = split_subtitle_sentences(seg_text, subtitle_range)
                 if len(subs) > 1:
                     total = max(sum(_len_zh(s) for s in subs), 1)
                     acc = offset

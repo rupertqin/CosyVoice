@@ -5,7 +5,8 @@
 ----
 1. 零样本复刻合成：--model cosyvoice2/cosyvoice3 + --voice 参考音色
 2. 注释式发音纠音：文本写 信{xìn} → 合成读 xìn，字幕显示"信"（仅 cosyvoice3）
-3. 可选逐句字幕：--srt（srt/vtt），自动处理句子合并、句尾标点、引号归位
+3. 可选逐句字幕：--srt（srt/vtt）。先切句再切分句：一条字幕不跨句、
+   不在句中切断（只有超长句才在逗号处切开）；自动处理短句合并、句尾标点、引号归位
 4. 句间停顿：--sentence-pause 毫秒（合成段之间插静音）；
    文本内标记 [pause] / [pause:500] / 【停顿:500】可精确指定停顿位置，标记不朗读、不进字幕
 5. 长段落自动停顿：--auto-pause-chars N + --auto-pause-ms（段落字数超过 N 时，
@@ -293,7 +294,7 @@ def _run_parallel(args, tts_text):
                '--out', os.path.join(work, 'part{}.wav'.format(idx)),
                '--srt', os.path.join(work, 'part{}.srt'.format(idx)),
                '--srt-format', 'srt',
-               '--srt-min-length', str(args.srt_min_length),
+               '--srt-range', str(args.srt_range[0]), str(args.srt_range[1]),
                '--bits', str(args.bits),
                '--bitrate', str(args.bitrate),
                '--flow-steps', str(args.flow_steps),
@@ -458,7 +459,7 @@ def _synth_with_markers(cv, args, parts, pauses, prompt_text, prompt_wav):
         if args.srt:
             audio, srt_str = cv.inference_zero_shot(
                 tts_part, prompt_text, prompt_wav, stream=False, speed=args.speed,
-                return_subtitles='srt', subtitle_min_length=args.srt_min_length,
+                return_subtitles='srt', subtitle_range=tuple(args.srt_range),
                 subtitle_text=sub_part, sentence_pause=pause_sec)
             for e in parse_srt(srt_str):
                 segments.append({'text': e['text'],
@@ -544,7 +545,9 @@ def _cache_fingerprint(args, voice_name, prompt_wav):
         CACHE_VERSION, args.model, voice_name, _file_sha1(prompt_wav),
         str(args.flow_steps), '%.6f' % float(args.speed),
         str(args.sentence_pause), str(args.auto_pause_chars),
-        str(args.auto_pause_ms), str(args.srt_min_length),
+        # 字幕区间只影响字幕文字，不改变音频；这里只取 min 且格式与旧版一致，
+        # 免得多加字段让已有的段落缓存整体失效
+        str(args.auto_pause_ms), str(args.srt_range[0]),
     )[:12]
 
 
@@ -666,7 +669,7 @@ def _synth_paragraph(cv, args, para, prompt_text, prompt_wav):
         tts_part, sub_part = expand_pinyin_annotations(part)
         audio, srt_str = cv.inference_zero_shot(
             tts_part, prompt_text, prompt_wav, stream=False, speed=args.speed,
-            return_subtitles='srt', subtitle_min_length=args.srt_min_length,
+            return_subtitles='srt', subtitle_range=tuple(args.srt_range),
             subtitle_text=sub_part, sentence_pause=args.sentence_pause / 1000.0)
         base = offset
         audios.append(audio)
@@ -809,7 +812,7 @@ def _parse_regen(spec):
 def _synth_by_paragraphs(cv, args, paragraphs, prompt_text, prompt_wav):
     """段落级合成主流程：逐段命中/合成 → 拼接 → 字幕时间轴重算。"""
     import torch
-    from srt import shift_leading_punct
+    from srt import shift_leading_punct, stitch_cues_by_source
     from cosyvoice.utils.common import set_all_random_seed
 
     sr = cv.sample_rate
@@ -867,6 +870,10 @@ def _synth_by_paragraphs(cv, args, paragraphs, prompt_text, prompt_wav):
             print('  [{}] 重合成（变体 {}，seed {}，{:.1f}s）'.format(
                 i, variant, seed_i, cost), flush=True)
 
+        # 缓存里的字幕可能来自旧版本（在逗号处把句子劈开）：按原文把接缝拼回去。
+        # 对刚合成的新数据是无操作（接缝已在句末）。
+        srt = stitch_cues_by_source(para, srt, args.srt_range)
+
         if i > 1:
             markers = [m for m in (prev_tail_marker, head_marker) if m > 0]
             target_ms = float(sum(markers)) if markers else float(args.join_gap_ms)
@@ -896,6 +903,10 @@ def _synth_by_paragraphs(cv, args, paragraphs, prompt_text, prompt_wav):
     return speech, segments
 
 
+# 字幕字数区间默认值 (min, max)：短句合并到 min，一条字幕超过 max 才在句内切。
+# 改了 CONFIG_DEFAULTS.srt_range 时这里也要一起改（配置写坏时用它兜底）。
+_SRT_RANGE_DEFAULT = (12, 24)
+
 CONFIG_DEFAULTS = {
     'model': 'cosyvoice2',
     'voice': None,
@@ -906,7 +917,7 @@ CONFIG_DEFAULTS = {
     'bitrate': '128k',
     'srt': None,
     'srt_format': 'srt',
-    'srt_min_length': 12,
+    'srt_range': list(_SRT_RANGE_DEFAULT),
     'flow_steps': 10,
     'speed': 1.0,
     'sentence_pause': 0,
@@ -951,6 +962,24 @@ def _load_config(path):
     return cfg
 
 
+def _normalize_srt_range(val, default=_SRT_RANGE_DEFAULT):
+    """把配置/命令行给的 srt_range 归一化为 [min, max]。
+
+    接受 [12, 24] / (12, 24) / "12,24" / "12-24"；写坏时告警并回退默认值。
+    """
+    try:
+        parts = ([p for p in re.split(r'[,，、/:：\-\s]+', val.strip()) if p]
+                 if isinstance(val, str) else list(val))
+        if len(parts) != 2:
+            raise ValueError
+        min_len, max_len = int(parts[0]), int(parts[1])
+    except (TypeError, ValueError):
+        print('警告：srt_range 需要 [min, max] 两个整数（如 [12, 24]），'
+              '已回退 {}'.format(list(default)))
+        return list(default)
+    return [max(0, min_len), max(0, max_len)]
+
+
 def _apply_config(args, cfg):
     """填参数：优先级 命令行 > 配置文件 > 代码默认值。
 
@@ -975,7 +1004,9 @@ def _apply_config(args, cfg):
                     val = val.strip().lower() not in ('0', 'false', 'no', 'off', '')
                 else:
                     val = bool(val)
-            elif key in ('bits', 'srt_min_length', 'flow_steps', 'sentence_pause',
+            elif key == 'srt_range':
+                val = _normalize_srt_range(val)
+            elif key in ('bits', 'flow_steps', 'sentence_pause',
                          'auto_pause_chars', 'auto_pause_ms', 'join_gap_ms',
                          'threads', 'jobs', 'seed'):
                 val = int(val) if val is not None else val
@@ -1071,8 +1102,10 @@ def _build_parser(voices):
                         help='可选：同步导出的 srt/vtt 字幕路径，例如 output.srt（不传则不导出）')
     parser.add_argument('--srt-format', choices=['srt', 'vtt'], default=None,
                         help='字幕格式，默认 srt')
-    parser.add_argument('--srt-min-length', type=int, default=None,
-                        help='每条字幕的最短字符数，相邻过短句会向后合并（默认 12；传 0 表示仅按标点切不合并）')
+    parser.add_argument('--srt-range', type=int, nargs=2, default=None,
+                        metavar=('MIN', 'MAX'),
+                        help='每条字幕的可见字数区间（默认 12 24）：过短句向后合并到 MIN，'
+                             '超过 MAX 才在句内按逗号切；0 0 = 只按句末标点切，不合并不切')
     parser.add_argument('--seed', type=int, default=None, help='随机种子，固定可复现')
     parser.add_argument('--flow-steps', type=int, default=None,
                         help='Flow 扩散步数（默认 10，越快越糊）。实测 10→5 约快 33%%，质量略降；建议 5~8')
@@ -1241,7 +1274,7 @@ def main():
         speech, subtitle = cv.inference_zero_shot(
             tts_text_in, prompt_text, prompt_wav, stream=False, speed=args.speed,
             srt_path=args.srt, return_subtitles=args.srt_format,
-            subtitle_min_length=args.srt_min_length,
+            subtitle_range=tuple(args.srt_range),
             subtitle_text=subtitle_text,
             sentence_pause=pause_sec,
         )
